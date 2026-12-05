@@ -1,228 +1,117 @@
 'use client'
 
-import { useCallback, useEffect, useState } from 'react'
-import { lineConnectionsApi, type LineConnection } from '@/lib/api'
+import { useEffect, useState } from 'react'
 import Header from '@/components/layout/header'
 import IgAccountsSection from '@/components/settings/ig-accounts-section'
+import MessengerProfileSection from '@/components/settings/messenger-profile-section'
+import DeliverySafetySection from '@/components/settings/delivery-safety-section'
+import CommentModerationSection from '@/components/settings/comment-moderation-section'
+import LineConnectionsSection from '@/components/settings/line-connections-section'
+import TeamAndDataSection from '@/components/settings/team-and-data-section'
 
-const ACCENT = '#E1306C'
+type SettingsTabId =
+  | 'accounts'
+  | 'messenger-profile'
+  | 'delivery-safety'
+  | 'moderation'
+  | 'line-connections'
+  | 'team-data'
+
+const TABS: Array<{
+  id: SettingsTabId
+  label: string
+  sub: string
+  ownerBadge?: boolean
+}> = [
+  { id: 'accounts', label: 'Instagram アカウント', sub: 'トークン・資格情報・Webhook' },
+  { id: 'messenger-profile', label: 'DM入口・顧客体験', sub: 'アイスブレーカー・常設メニュー' },
+  { id: 'delivery-safety', label: '配信安全・ガードレール', sub: '非常停止・予約聴取ON/OFF・時間帯' },
+  { id: 'moderation', label: 'コメント保護', sub: 'NGワード自動非表示・復元' },
+  { id: 'line-connections', label: '外部連携（LINE）', sub: 'LINE Harness 接続先管理', ownerBadge: true },
+  { id: 'team-data', label: 'チーム・データ管理', sub: 'スタッフ権限・APIキー・削除申請', ownerBadge: true },
+]
 
 export default function SettingsPage() {
-  const [connections, setConnections] = useState<LineConnection[]>([])
-  const [loading, setLoading] = useState(true)
-  const [error, setError] = useState('')
+  const [activeTab, setActiveTab] = useState<SettingsTabId>('accounts')
+  const [role, setRole] = useState<'owner' | 'admin' | 'staff'>('owner')
 
-  // New connection form
-  const [name, setName] = useState('')
-  const [url, setUrl] = useState('')
-  const [apiKey, setApiKey] = useState('')
-  const [saving, setSaving] = useState(false)
-
-  // Per-connection test results
-  const [testResults, setTestResults] = useState<Record<string, string>>({})
-
-  const load = useCallback(async () => {
-    setLoading(true)
-    setError('')
-    try {
-      const rows = await lineConnectionsApi.list()
-      setConnections(rows)
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'failed to load')
-    } finally {
-      setLoading(false)
+  useEffect(() => {
+    const rawRole = sessionStorage.getItem('igh_staff_role')
+    if (rawRole === 'owner' || rawRole === 'admin' || rawRole === 'staff') setRole(rawRole)
+    const tabParam = new URLSearchParams(window.location.search).get('tab') as SettingsTabId | null
+    if (tabParam && TABS.some((t) => t.id === tabParam)) {
+      setActiveTab(tabParam)
     }
   }, [])
 
-  useEffect(() => {
-    load()
-  }, [load])
-
-  const handleAdd = async () => {
-    if (!name.trim() || !url.trim() || !apiKey.trim()) return
-    setSaving(true)
-    setError('')
-    try {
-      await lineConnectionsApi.create({
-        name: name.trim(),
-        worker_url: url.trim(),
-        api_key: apiKey.trim(),
-      })
-      setName('')
-      setUrl('')
-      setApiKey('')
-      await load()
-    } catch (err) {
-      setError(err instanceof Error ? err.message : '追加失敗')
-    } finally {
-      setSaving(false)
-    }
-  }
-
-  const handleDelete = async (conn: LineConnection) => {
-    if (!confirm(`「${conn.name}」を削除しますか？`)) return
-    try {
-      await lineConnectionsApi.remove(conn.id)
-      await load()
-    } catch (err) {
-      setError(err instanceof Error ? err.message : '削除失敗')
-    }
-  }
-
-  const handleSetDefault = async (conn: LineConnection) => {
-    try {
-      await lineConnectionsApi.setDefault(conn.id)
-      await load()
-    } catch (err) {
-      setError(err instanceof Error ? err.message : '変更失敗')
-    }
-  }
-
-  const handleTest = async (conn: LineConnection) => {
-    setTestResults((prev) => ({ ...prev, [conn.id]: '...' }))
-    const res = await lineConnectionsApi.test(conn.id)
-    setTestResults((prev) => ({
-      ...prev,
-      [conn.id]: res.success ? '✅ 接続OK' : `❌ ${res.error ?? 'failed'}`,
-    }))
+  const selectTab = (id: SettingsTabId) => {
+    setActiveTab(id)
+    const url = new URL(window.location.href)
+    url.searchParams.set('tab', id)
+    window.history.replaceState({}, '', url.toString())
   }
 
   return (
     <div>
-      <Header title="設定" description="Instagram アカウントと外部サービスの連携を管理" />
+      <Header
+        title="設定ハブ"
+        description="アカウント連携・顧客DM入口・配信ガードレール・コメント保護・スタッフ権限を一元管理します"
+        badge={
+          <span className="px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-gray-100 text-gray-700 border border-gray-200">
+            権限: {role === 'owner' ? 'オーナー' : role === 'admin' ? '管理者' : 'スタッフ'}
+          </span>
+        }
+      />
 
-      {error && (
-        <div className="mb-4 bg-red-50 border border-red-200 rounded-lg px-4 py-3 text-sm text-red-700 max-w-2xl">
-          {error}
+      {role === 'staff' ? (
+        <div className="bg-white rounded-xl border border-gray-200 p-6 text-sm text-gray-600">
+          システム設定の変更は管理者・オーナー権限が必要です。日々の顧客応対は「チャット」「予約聴取・フォーム」から行ってください。
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 lg:grid-cols-[240px_1fr] gap-6 items-start">
+          {/* Left sub-navigation (desktop) / Horizontal tabs (mobile) */}
+          <nav
+            aria-label="設定カテゴリ"
+            className="flex lg:flex-col gap-1 overflow-x-auto lg:overflow-visible pb-2 lg:pb-0 lg:sticky lg:top-6 calm-scroll"
+          >
+            {TABS.map((tab) => {
+              const active = activeTab === tab.id
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => selectTab(tab.id)}
+                  className={`shrink-0 lg:shrink text-left px-3.5 py-2.5 rounded-xl border transition-colors ${
+                    active
+                      ? 'bg-white border-[#E1306C]/40 text-[#a61e4d] shadow-2xs'
+                      : 'bg-transparent border-transparent text-gray-600 hover:bg-white/70 hover:text-gray-900'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[13px] font-semibold whitespace-nowrap">{tab.label}</span>
+                    {tab.ownerBadge && (
+                      <span className="text-[9px] px-1.5 py-0.2 rounded bg-gray-100 text-gray-500 font-medium">
+                        Owner
+                      </span>
+                    )}
+                  </div>
+                  <p className="hidden lg:block text-[11px] text-gray-500 mt-0.5 truncate">{tab.sub}</p>
+                </button>
+              )
+            })}
+          </nav>
+
+          {/* Active panel */}
+          <div className="min-w-0">
+            {activeTab === 'accounts' && <IgAccountsSection />}
+            {activeTab === 'messenger-profile' && <MessengerProfileSection />}
+            {activeTab === 'delivery-safety' && <DeliverySafetySection />}
+            {activeTab === 'moderation' && <CommentModerationSection />}
+            {activeTab === 'line-connections' && <LineConnectionsSection />}
+            {activeTab === 'team-data' && <TeamAndDataSection />}
+          </div>
         </div>
       )}
-
-      <div className="max-w-2xl space-y-6">
-        {/* Instagram アカウント管理 */}
-        <IgAccountsSection />
-
-        {/* 登録済み接続先 */}
-        <section className="bg-kumo-base rounded-xl border border-kumo-line p-6">
-          <div className="flex items-center justify-between mb-4">
-            <div>
-              <h2 className="text-sm font-semibold text-kumo-default">🔗 LINE Harness 接続先</h2>
-              <p className="text-[11px] text-kumo-subtle mt-1">
-                特典DMのリンクは、選ばれた接続先の tracked link を経由してクリック計測＋LINE連携
-              </p>
-            </div>
-          </div>
-
-          {loading ? (
-            <div className="text-sm text-kumo-subtle">読み込み中...</div>
-          ) : connections.length === 0 ? (
-            <div className="text-sm text-kumo-subtle text-center py-6 border border-dashed border-kumo-line rounded-lg">
-              接続先が未登録です。下のフォームから追加してください
-            </div>
-          ) : (
-            <div className="space-y-2">
-              {connections.map((conn) => (
-                <div
-                  key={conn.id}
-                  className="flex items-center justify-between p-3 bg-kumo-canvas rounded-lg border border-kumo-line"
-                >
-                  <div className="flex-1 min-w-0">
-                    <div className="flex items-center gap-2">
-                      <span className="text-sm font-medium text-kumo-default">{conn.name}</span>
-                      {conn.is_default && (
-                        <span className="px-1.5 py-0.5 rounded-full text-[10px] font-semibold bg-green-100 text-green-700">
-                          デフォルト
-                        </span>
-                      )}
-                    </div>
-                    <div className="text-[11px] text-kumo-subtle font-mono truncate mt-0.5">
-                      {conn.worker_url}
-                    </div>
-                    <div className="text-[10px] text-kumo-subtle font-mono mt-0.5">
-                      Key: {conn.api_key_masked}
-                    </div>
-                  </div>
-                  <div className="flex items-center gap-1 shrink-0">
-                    {testResults[conn.id] && (
-                      <span className="text-[11px] mr-1">{testResults[conn.id]}</span>
-                    )}
-                    {!conn.is_default && (
-                      <button
-                        type="button"
-                        onClick={() => handleSetDefault(conn)}
-                        className="px-2 py-1 text-xs text-kumo-subtle bg-kumo-base border border-kumo-line rounded hover:bg-kumo-canvas"
-                      >
-                        デフォルト
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      onClick={() => handleTest(conn)}
-                      className="px-2 py-1 text-xs text-kumo-subtle bg-kumo-base border border-kumo-line rounded hover:bg-kumo-canvas"
-                    >
-                      テスト
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleDelete(conn)}
-                      className="px-2 py-1 text-xs text-red-500 bg-kumo-base border border-red-200 rounded hover:bg-red-50"
-                    >
-                      削除
-                    </button>
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-        </section>
-
-        {/* 新規追加 */}
-        <section className="bg-kumo-base rounded-xl border border-kumo-line p-6">
-          <h2 className="text-sm font-semibold text-kumo-default mb-3">接続先を追加</h2>
-          <div className="space-y-3">
-            <div>
-              <label className="block text-xs font-medium text-kumo-subtle mb-1">名前</label>
-              <input
-                type="text"
-                value={name}
-                onChange={(e) => setName(e.target.value)}
-                placeholder="本番 / テスト / LINE メイン など"
-                className="w-full px-3 py-2 border border-kumo-line rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-[#E1306C] placeholder:text-gray-300 placeholder:font-normal"
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-medium text-kumo-subtle mb-1">Worker URL</label>
-              <input
-                type="url"
-                value={url}
-                onChange={(e) => setUrl(e.target.value)}
-                placeholder="https://ig-harness-worker.<account>.workers.dev"
-                className="w-full px-3 py-2 border border-kumo-line rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-[#E1306C] font-mono placeholder:text-gray-300 placeholder:font-normal"
-              />
-            </div>
-            <div>
-              <label className="block text-xs font-medium text-kumo-subtle mb-1">API Key</label>
-              <input
-                type="password"
-                value={apiKey}
-                onChange={(e) => setApiKey(e.target.value)}
-                placeholder="lh_xxxxxxxxxxxxx"
-                className="w-full px-3 py-2 border border-kumo-line rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-[#E1306C] font-mono placeholder:text-gray-300 placeholder:font-normal"
-              />
-            </div>
-            <div className="pt-2">
-              <button
-                type="button"
-                onClick={handleAdd}
-                disabled={saving || !name.trim() || !url.trim() || !apiKey.trim()}
-                className="px-4 py-2 rounded-lg text-sm font-medium text-white disabled:opacity-50"
-                style={{ backgroundColor: ACCENT }}
-              >
-                {saving ? '追加中...' : '追加'}
-              </button>
-            </div>
-          </div>
-        </section>
-      </div>
     </div>
   )
 }

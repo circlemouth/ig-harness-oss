@@ -28,6 +28,8 @@ import { hideCommentIfModerated } from '../lib/comment-moderation.js';
 import { enqueueCommentRuleJob, normalizeReplyMode, processCommentRuleJobs, resumeCommentJobs } from '../services/comment-rule-jobs.js';
 import { forwardLinkedInstagramEngagement } from '../services/line-mileage.js';
 import { isOutboundPaused } from '../services/human-touch.js';
+import { isAutoReplyPaused, markChatUnread } from '../services/chat-state.js';
+import { handleIntakeReply, isBookingIntakeEnabled, matchIntakeTrigger, startIntakeSession } from '../services/booking-intake.js';
 import type { IgAccount } from '@ig-harness/db';
 import type { Env } from '../index.js';
 
@@ -277,7 +279,13 @@ export async function handleMessagingEvent(
     if (event.message || event.postback) await logMessage(db,{ followerId:follower.id,direction:'in',messageType:'text',triggerSource:null,body:JSON.stringify({ text:event.message?.text ?? event.postback?.title ?? '[attachment]', channel:observeOnly?'standby':'messaging' }) });
     return;
   }
-  if (accountId) await resumeCommentJobs(db,follower.id,accountId);
+  // Inbox bookkeeping: a customer DM flags the conversation unread (notes,
+  // assignee and the pause switch are preserved). Best-effort — never blocks handling.
+  if (event.message) await markChatUnread(db, follower.id, accountId ?? follower.account_id ?? 'default');
+  // Staff can pause automated replies for a single conversation. Inbound logging
+  // and CONNECT: linking keep working; every automated reply below is skipped.
+  const autoReplyPaused = await isAutoReplyPaused(db, follower.id);
+  if (accountId && !autoReplyPaused) await resumeCommentJobs(db,follower.id,accountId);
 
   // Operator stop switch (U22): inbound bookkeeping above still runs, but no
   // automated send below happens while paused. Queue processors also skip
@@ -347,7 +355,7 @@ export async function handleMessagingEvent(
       subjectKey: ref,
       metadata: { accountId: accountId ?? null, ref, source: event.referral.source ?? null },
     });
-    if (!paused && ref) {
+    if (!paused && !autoReplyPaused && ref) {
       const scenarios = await getScenarios(db, { accountId });
       for (const scenario of scenarios) {
         if (scenario.trigger_type === 'dm_keyword' && scenario.is_active && scenario.trigger_keyword && ref.includes(scenario.trigger_keyword)) {
@@ -423,6 +431,22 @@ export async function handleMessagingEvent(
       return; // Don't process further
     }
 
+    // Per-conversation auto-reply pause: nothing automated past this point.
+    if (autoReplyPaused) return;
+
+    // Booking intake (opt-in). Everything below is skipped unless the account's
+    // master toggle is ON, so a default deployment behaves exactly as before.
+    const intakeEnabled = Boolean(accountId) && await isBookingIntakeEnabled(db, accountId!);
+    if (intakeEnabled) {
+      try {
+        // An in-flight session owns the reply (answers, back/skip/cancel, confirmation).
+        if (await handleIntakeReply(db, igClient, { id: follower.id, igsid: senderId }, incomingText, { accountId: accountId!, workerUrl })) return;
+      } catch (err) {
+        console.error('Booking intake reply failed:', err);
+        throw err;
+      }
+    }
+
     if (accountId && await resumeCommentGate(db,igClient,{id:follower.id,igsid:senderId},accountId,igAccount)) return;
 
     // Engagement gate DM keyword trigger
@@ -439,6 +463,15 @@ export async function handleMessagingEvent(
       }
     } catch (err) {
       console.error('DM keyword gate trigger failed:', err);
+    }
+
+    // Booking intake trigger: active flow whose payload/keyword matches this DM.
+    if (intakeEnabled) {
+      const flow = await matchIntakeTrigger(db, accountId!, incomingText);
+      if (flow) {
+        await startIntakeSession(db, igClient, { flow, follower: { id: follower.id, igsid: senderId }, accountId: accountId!, startedBy: 'customer' });
+        return;
+      }
     }
 
     // Check dm_keyword scenario triggers
@@ -477,15 +510,15 @@ export async function handleMessagingEvent(
 
   if (event.message && !event.message.text && !event.message.quick_reply && !event.message.reply_to?.story) {
     await logMessage(db, { followerId: follower.id, direction: 'in', messageType: 'text', body: JSON.stringify({ text: '[attachment]' }), triggerSource: null });
-    if (accountId && await resumeCommentGate(db, igClient, { id: follower.id, igsid: senderId }, accountId, igAccount)) return;
+    if (accountId && !autoReplyPaused && await resumeCommentGate(db, igClient, { id: follower.id, igsid: senderId }, accountId, igAccount)) return;
   }
 
-  if (event.message?.attachments?.some((attachment) => attachment.type === 'story_mention')) {
+  if (!autoReplyPaused && event.message?.attachments?.some((attachment) => attachment.type === 'story_mention')) {
     await handleMentionEvent(db, igClient, { mentioned_user_id: senderId }, igAccount, accountId);
   }
 
   // Handle postback events
-  if (event.postback && !paused) {
+  if (event.postback && !paused && !autoReplyPaused) {
     const payload = parsePostbackPayload(event.postback.payload ?? '');
     if (payload.kind === 'check_follow') {
       try {
@@ -509,7 +542,22 @@ export async function handleMessagingEvent(
         console.error('Follow check postback failed:', err);
       }
     } else {
-      console.log('Unknown postback payload:', event.postback.payload);
+      // Booking intake over postback buttons (opt-in): control payloads
+      // (INTAKE_*) continue a session, otherwise trigger_payload starts a flow.
+      const postbackPayload = event.postback.payload ?? '';
+      let handledByIntake = false;
+      if (accountId && postbackPayload && await isBookingIntakeEnabled(db, accountId)) {
+        const person = { id: follower.id, igsid: senderId };
+        handledByIntake = await handleIntakeReply(db, igClient, person, postbackPayload, { accountId, workerUrl });
+        if (!handledByIntake) {
+          const flow = await matchIntakeTrigger(db, accountId, postbackPayload, { payloadOnly: true });
+          if (flow) {
+            await startIntakeSession(db, igClient, { flow, follower: person, accountId, startedBy: 'customer' });
+            handledByIntake = true;
+          }
+        }
+      }
+      if (!handledByIntake) console.log('Unknown postback payload:', event.postback.payload);
     }
   }
 }

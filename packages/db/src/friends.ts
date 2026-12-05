@@ -13,6 +13,8 @@ export interface Friend {
   is_verified: number;
   score: number;
   metadata: string;
+  last_inbound_at?: string | null;
+  messaging_owner?: string | null;
   first_seen_at: string;
   updated_at: string;
   // Backward compat aliases

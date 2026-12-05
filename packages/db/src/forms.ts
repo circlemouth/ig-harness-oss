@@ -69,19 +69,19 @@ export interface CreateFormInput {
 }
 
 export async function createForm(db: D1Database, input: CreateFormInput): Promise<Form> {
-  const id = crypto.randomUUID();
+  // forms.id is INTEGER PRIMARY KEY AUTOINCREMENT — let SQLite assign it.
   const now = jstNow();
 
-  await db
+  const row = await db
     .prepare(
       `INSERT INTO forms
-         (id, name, description, fields, on_submit_tag_id, on_submit_scenario_id,
+         (name, description, fields, on_submit_tag_id, on_submit_scenario_id,
           on_submit_message_type, on_submit_message_content,
           save_to_metadata, is_active, submit_count, account_id, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?, ?)
+       RETURNING *`,
     )
     .bind(
-      id,
       input.name,
       input.description ?? null,
       input.fields,
@@ -94,9 +94,9 @@ export async function createForm(db: D1Database, input: CreateFormInput): Promis
       now,
       now,
     )
-    .run();
+    .first<Form>();
 
-  return (await getFormById(db, id))!;
+  return row!;
 }
 
 export interface UpdateFormInput {
@@ -172,15 +172,44 @@ export async function getFormSubmissions(
   db: D1Database,
   formId: string,
 ): Promise<FormSubmission[]> {
-  const result = await db
-    .prepare(
-      `SELECT fs.*, f.name as friend_name FROM form_submissions fs
-       LEFT JOIN followers f ON f.id = fs.friend_id
-       WHERE fs.form_id = ? ORDER BY fs.created_at DESC`,
-    )
-    .bind(formId)
-    .all<FormSubmission & { friend_name: string | null }>();
-  return result.results;
+  try {
+    const result = await db
+      .prepare(
+        `SELECT CAST(fs.id AS TEXT) AS id,
+                CAST(fs.form_id AS TEXT) AS form_id,
+                COALESCE(fs.friend_id, CAST(fs.follower_id AS TEXT)) AS friend_id,
+                COALESCE(fs.data, fs.answers) AS data,
+                COALESCE(fs.created_at, fs.submitted_at) AS created_at,
+                f.name AS friend_name
+         FROM form_submissions fs
+         LEFT JOIN followers f ON f.id = COALESCE(fs.friend_id, fs.follower_id)
+         WHERE fs.form_id = ?
+         UNION ALL
+         SELECT a.id,
+                CAST(a.form_id AS TEXT) AS form_id,
+                NULL AS friend_id,
+                a.data,
+                a.created_at,
+                NULL AS friend_name
+         FROM anonymous_form_submissions a
+         WHERE a.form_id = ?
+         ORDER BY created_at DESC`,
+      )
+      .bind(formId, formId)
+      .all<FormSubmission & { friend_name: string | null }>();
+    return result.results;
+  } catch {
+    // Fallback if anonymous_form_submissions is not yet present (e.g. pre-0028 DB).
+    const result = await db
+      .prepare(
+        `SELECT fs.*, f.name as friend_name FROM form_submissions fs
+         LEFT JOIN followers f ON f.id = fs.friend_id
+         WHERE fs.form_id = ? ORDER BY fs.created_at DESC`,
+      )
+      .bind(formId)
+      .all<FormSubmission & { friend_name: string | null }>();
+    return result.results;
+  }
 }
 
 export interface CreateFormSubmissionInput {
@@ -193,16 +222,34 @@ export async function createFormSubmission(
   db: D1Database,
   input: CreateFormSubmissionInput,
 ): Promise<FormSubmission> {
-  const id = crypto.randomUUID();
   const now = jstNow();
+  let submission: FormSubmission | null = null;
 
-  await db
-    .prepare(
-      `INSERT INTO form_submissions (id, form_id, friend_id, data, created_at)
-       VALUES (?, ?, ?, ?, ?)`,
-    )
-    .bind(id, input.formId, input.friendId ?? null, input.data, now)
-    .run();
+  // form_submissions.id is INTEGER PRIMARY KEY AUTOINCREMENT (no UUIDs). The
+  // legacy follower_id / answers columns are NOT NULL (+ FK to followers) and
+  // cannot be relaxed by an additive migration, so verified follower submits
+  // populate both legacy and newer columns while anonymous submits persist in
+  // anonymous_form_submissions.
+  if (input.friendId !== null && input.friendId !== undefined && input.friendId !== '') {
+    submission = await db
+      .prepare(
+        `INSERT INTO form_submissions (form_id, follower_id, answers, friend_id, data, created_at, submitted_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         RETURNING CAST(id AS TEXT) AS id, CAST(form_id AS TEXT) AS form_id, friend_id, data, created_at`,
+      )
+      .bind(input.formId, input.friendId, input.data, String(input.friendId), input.data, now, now)
+      .first<FormSubmission>();
+  } else {
+    const anonId = crypto.randomUUID();
+    submission = await db
+      .prepare(
+        `INSERT INTO anonymous_form_submissions (id, form_id, data, created_at)
+         VALUES (?, ?, ?, ?)
+         RETURNING id, CAST(form_id AS TEXT) AS form_id, NULL AS friend_id, data, created_at`,
+      )
+      .bind(anonId, input.formId, input.data, now)
+      .first<FormSubmission>();
+  }
 
   // Increment submit_count
   await db
@@ -210,8 +257,5 @@ export async function createFormSubmission(
     .bind(now, input.formId)
     .run();
 
-  return (await db
-    .prepare(`SELECT * FROM form_submissions WHERE id = ?`)
-    .bind(id)
-    .first<FormSubmission>())!;
+  return submission!;
 }

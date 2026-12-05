@@ -1,15 +1,20 @@
 import { createRequire } from 'node:module';
 const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite') as typeof import('node:sqlite');
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 let schemaPromise: Promise<string> | undefined;
 async function migratedSchema(): Promise<string> {
   const seed = new DatabaseSync(':memory:');
-  const runnerUrl = new URL('../../../../scripts/migration-runner.mjs', import.meta.url).href;
-  const { applyMigrations } = await import(runnerUrl);
+  // Resolve to a plain filesystem path instead of a percent-encoded file:// URL:
+  // Vite's dynamic import() cannot load `%E3%83%89...` (non-ASCII checkout
+  // paths such as ドキュメント) and reports "Failed to load url".
+  const repoDir = fileURLToPath(new URL('../../../../', import.meta.url).href);
+  const runnerPath = join(repoDir, 'scripts', 'migration-runner.mjs');
+  const { applyMigrations } = await import(/* @vite-ignore */ runnerPath);
   try {
     await applyMigrations({
-      repoDir: fileURLToPath(new URL('../../../../', import.meta.url).href), log() {},
+      repoDir, log() {},
       query: async (sql: string) => seed.prepare(sql).all(),
       execute: async (sql: string) => { seed.exec('BEGIN'); try { seed.exec(sql); seed.exec('COMMIT'); } catch (e) { seed.exec('ROLLBACK'); throw e; } },
     });

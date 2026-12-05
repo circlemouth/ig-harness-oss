@@ -123,7 +123,7 @@ const RESPONSE_TYPE_LABELS: Record<ResponseType, string> = {
 // Only text and image are fully supported in the current admin UI
 const SUPPORTED_RESPONSE_TYPES: ResponseType[] = ['text', 'image']
 
-const ACCENT = '#F77737'
+const ACCENT = '#E1306C'
 
 interface FormState {
   name: string

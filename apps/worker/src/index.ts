@@ -47,6 +47,7 @@ import { accounts } from './routes/accounts.js';
 import { capabilities } from './routes/capabilities.js';
 import { mediaPosts } from './routes/media-posts.js';
 import { messengerProfile } from './routes/messenger-profile.js';
+import { bookingIntake } from './routes/booking-intake.js';
 import { processMediaPosts } from './services/media-publish.js';
 import { ensureDefaultAccount, getAccountClient, toIgAccountRef } from './lib/accounts.js';
 import { recordCronRun, recordTokenValidity } from './lib/health.js';
@@ -167,6 +168,7 @@ app.route('/', accounts);
 app.route('/', capabilities);
 app.route('/', messengerProfile);
 app.route('/', mediaPosts);
+app.route('/', bookingIntake);
 
 // LINE Harness UUID linkage endpoint
 app.get('/connect', (c) => {

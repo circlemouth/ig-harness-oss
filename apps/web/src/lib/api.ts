@@ -58,7 +58,7 @@ let currentAccountId: string | null = null
 export function setApiAccountId(id: string | null) { currentAccountId = id }
 
 // Shared resources are account-agnostic; everything else gets ?account_id=.
-const ACCOUNT_AGNOSTIC = ['/api/auth', '/api/accounts', '/api/staff', '/api/images', '/api/line-connections', '/api/integrations', '/api/health']
+const ACCOUNT_AGNOSTIC = ['/api/auth', '/api/accounts', '/api/staff', '/api/images', '/api/line-connections', '/api/integrations', '/api/health', '/api/data-deletion']
 
 function withAccount(path: string): string {
   if (!currentAccountId) return path
@@ -97,6 +97,26 @@ export async function fetchApi<T>(path: string, options?: RequestInit): Promise<
 
 // ── Follower types (serialized by the worker's friends route) ──
 
+export type ChatStatus = 'unread' | 'in_progress' | 'resolved'
+
+export type IntakeSessionState =
+  | 'in_progress'
+  | 'confirming'
+  | 'submitted'
+  | 'confirmed'
+  | 'rescheduling'
+  | 'cancelled'
+  | 'expired'
+
+export interface ActiveIntakeSummary {
+  id: string
+  flowId: string
+  flowName: string
+  state: IntakeSessionState
+  currentStepIndex: number
+  updatedAt: string
+}
+
 export interface FollowerApi {
   id: string
   igsid: string | null
@@ -109,6 +129,34 @@ export interface FollowerApi {
   createdAt: string
   updatedAt: string
   tags: Tag[]
+  // Chat & messaging window enrichments
+  lastInboundAt?: string | null
+  messagingOwner?: 'primary' | 'standby' | string
+  windowOpen?: boolean
+  windowRemainingSeconds?: number
+  chatStatus?: ChatStatus
+  assignedStaffId?: string | null
+  notes?: string
+  autoReplyPaused?: boolean
+  lastMessagePreview?: string | null
+  lastMessageAt?: string | null
+  lastMessageDirection?: 'in' | 'out' | null
+  lastMessageType?: string | null
+  activeIntake?: ActiveIntakeSummary | null
+}
+
+export interface FollowerDetailApi extends FollowerApi {
+  intakeSessions?: BookingIntakeSessionApi[]
+  scenarios?: Array<{
+    id: string
+    scenarioId: string
+    scenarioName?: string
+    currentStepOrder: number
+    status: string
+    endReason?: string | null
+    startedAt: string
+    nextDeliveryAt?: string | null
+  }>
 }
 
 export type FollowerListResponse = {
@@ -162,6 +210,8 @@ export interface EngagementGate {
   /** 'thread' = reply under the comment (default), 'mention' = new @username comment. */
   comment_reply_mode?: CommentReplyMode | null
   followup_dm_sequence?: string | null
+  /** 1 = allow same follower to trigger this gate more than once */
+  allow_repeat?: number
   /** LINE Harness cross-link binding. When set, reward DM URLs are auto
    *  rewritten through a LINE Harness tracked link so IG↔LINE userId is
    *  captured on click. */
@@ -592,6 +642,43 @@ export const broadcastsApi = {
     if (!res.data) throw new Error(res.error || '下書きの作成に失敗しました')
     return res.data
   },
+  create: async (input: {
+    name: string
+    messageType: 'text' | 'image' | 'template' | 'quick_reply'
+    body: string
+    tagId?: string | null
+    scheduledAt?: string | null
+  }): Promise<BroadcastApi> => {
+    const res = await fetchApi<ApiResponse<BroadcastApi>>('/api/broadcasts', {
+      method: 'POST',
+      body: JSON.stringify({
+        name: input.name,
+        messageType: input.messageType,
+        body: input.body,
+        tagFilter: input.tagId ? JSON.stringify({ tagId: input.tagId }) : null,
+        scheduledAt: input.scheduledAt || null,
+      }),
+    })
+    if (!res.data) throw new Error(res.error || '配信の作成に失敗しました')
+    return res.data
+  },
+  update: async (
+    id: string,
+    patch: Partial<{
+      name: string
+      messageType: 'text' | 'image' | 'template' | 'quick_reply'
+      body: string
+      tagFilter: string | null
+      scheduledAt: string | null
+    }>,
+  ): Promise<BroadcastApi> => {
+    const res = await fetchApi<ApiResponse<BroadcastApi>>(`/api/broadcasts/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(patch),
+    })
+    if (!res.data) throw new Error(res.error || '配信の更新に失敗しました')
+    return res.data
+  },
   send: async (id: string): Promise<BroadcastApi | null> => {
     const res = await fetchApi<ApiResponse<BroadcastApi | null>>(
       `/api/broadcasts/${encodeURIComponent(id)}/send`,
@@ -609,9 +696,10 @@ export const broadcastsApi = {
 export interface FormField {
   name: string
   label: string
-  type: 'text' | 'email' | 'tel' | 'textarea' | 'select'
+  type: 'text' | 'email' | 'tel' | 'textarea' | 'select' | 'radio' | 'checkbox' | 'date'
   required?: boolean
   options?: string[]
+  placeholder?: string
 }
 
 export interface FormApi {
@@ -639,17 +727,29 @@ export interface FormSubmissionApi {
   createdAt: string
 }
 
+export interface FormUpsertInput {
+  name: string
+  description?: string | null
+  fields: FormField[]
+  onSubmitTagId?: string | null
+  onSubmitScenarioId?: string | null
+  onSubmitMessageType?: 'text' | 'flex' | null
+  onSubmitMessageContent?: string | null
+  saveToMetadata?: boolean
+  isActive?: boolean
+}
+
 export const formsApi = {
   list: async (): Promise<FormApi[]> => {
     const res = await fetchApi<ApiResponse<FormApi[]>>('/api/forms')
     return res.data ?? []
   },
-  create: async (input: { name: string; description?: string | null; fields: FormField[]; onSubmitTagId?: string | null }): Promise<FormApi> => {
+  create: async (input: FormUpsertInput): Promise<FormApi> => {
     const res = await fetchApi<ApiResponse<FormApi>>('/api/forms', { method: 'POST', body: JSON.stringify(input) })
     if (!res.data) throw new Error(res.error || 'フォームの作成に失敗しました')
     return res.data
   },
-  update: async (id: string, patch: Partial<{ name: string; isActive: boolean }>): Promise<FormApi> => {
+  update: async (id: string, patch: Partial<FormUpsertInput>): Promise<FormApi> => {
     const res = await fetchApi<ApiResponse<FormApi>>(`/api/forms/${encodeURIComponent(id)}`, { method: 'PUT', body: JSON.stringify(patch) })
     if (!res.data) throw new Error(res.error || 'フォームの更新に失敗しました')
     return res.data
@@ -660,6 +760,14 @@ export const formsApi = {
   submissions: async (id: string): Promise<FormSubmissionApi[]> => {
     const res = await fetchApi<ApiResponse<FormSubmissionApi[]>>(`/api/forms/${encodeURIComponent(id)}/submissions`)
     return res.data ?? []
+  },
+  issueToken: async (id: string, followerId: string): Promise<string> => {
+    const res = await fetchApi<ApiResponse<{ token: string }>>(`/api/forms/${encodeURIComponent(id)}/token`, {
+      method: 'POST',
+      body: JSON.stringify({ followerId }),
+    })
+    if (!res.data?.token) throw new Error(res.error || '署名トークンの発行に失敗しました')
+    return res.data.token
   },
 }
 
@@ -716,6 +824,17 @@ export const lineConnectionsApi = {
   },
   remove: async (id: string): Promise<void> => {
     await fetchApi<ApiResponse<null>>(`/api/line-connections/${id}`, { method: 'DELETE' })
+  },
+  update: async (
+    id: string,
+    patch: Partial<{ name: string; worker_url: string; api_key: string; account_id: string | null; is_default: boolean }>,
+  ): Promise<LineConnection> => {
+    const res = await fetchApi<ApiResponse<LineConnection>>(`/api/line-connections/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    })
+    if (!res.data) throw new Error(res.error || '更新に失敗しました')
+    return res.data
   },
   setDefault: async (id: string): Promise<void> => {
     await fetchApi<ApiResponse<null>>(`/api/line-connections/${id}/set-default`, {
@@ -928,20 +1047,72 @@ export const engagementGatesApi = {
   delete: async (id: string): Promise<void> => {
     await fetchApi<ApiResponse<null>>(`/api/engagement-gates/${id}`, { method: 'DELETE' })
   },
+  deliveries: async (id: string): Promise<Array<{
+    id: string
+    follower_id: number
+    igsid: string
+    username?: string | null
+    status: string
+    loop_count: number
+    triggered_at: string
+    delivered_at?: string | null
+    end_reason?: string | null
+  }>> => {
+    const res = await fetchApi<ApiResponse<Array<{
+      id: string
+      follower_id: number
+      igsid: string
+      username?: string | null
+      status: string
+      loop_count: number
+      triggered_at: string
+      delivered_at?: string | null
+      end_reason?: string | null
+    }>>>(`/api/engagement-gates/${encodeURIComponent(id)}/deliveries`)
+    return res.data ?? []
+  },
 }
 
 // ── Scenario types (aligned with worker's scenarios route) ──
+
+export interface ScenarioStepApi {
+  id: string
+  scenarioId: string
+  stepOrder: number
+  delayMinutes: number
+  messageType: 'text' | 'image' | 'template' | 'quick_reply'
+  messageContent: string
+  conditionType: string | null
+  conditionValue: string | null
+  nextStepOnFalse: number | null
+  createdAt: string
+}
+
+export interface ScenarioEnrollmentApi {
+  id: string
+  friendId: string
+  username: string | null
+  displayName: string | null
+  currentStepOrder: number
+  status: string
+  endReason: string | null
+  startedAt: string
+  nextDeliveryAt: string | null
+  updatedAt: string
+}
 
 export interface ScenarioApi {
   id: string
   name: string
   description: string | null
   triggerType: string
+  triggerKeyword?: string | null
   triggerTagId: string | null
   isActive: boolean
   createdAt: string
   updatedAt: string
   stepCount?: number
+  steps?: ScenarioStepApi[]
 }
 
 export const api = {
@@ -1019,23 +1190,615 @@ export const api = {
       fetchApi<ApiResponse<ScenarioApi[]>>('/api/scenarios'),
     get: (id: string) =>
       fetchApi<ApiResponse<ScenarioApi>>(`/api/scenarios/${id}`),
-    create: (data: { name: string; triggerType: string; triggerTagId?: string | null; isActive: boolean }) =>
+    create: (data: { name: string; description?: string | null; triggerType: string; triggerKeyword?: string | null; triggerTagId?: string | null; isActive: boolean }) =>
       fetchApi<ApiResponse<ScenarioApi>>('/api/scenarios', {
         method: 'POST',
         body: JSON.stringify(data),
       }),
-    update: (id: string, data: { isActive?: boolean; name?: string; triggerType?: string }) =>
+    update: (id: string, data: { isActive?: boolean; name?: string; description?: string | null; triggerType?: string; triggerKeyword?: string | null; triggerTagId?: string | null }) =>
       fetchApi<ApiResponse<ScenarioApi>>(`/api/scenarios/${id}`, {
         method: 'PUT',
         body: JSON.stringify(data),
       }),
     delete: (id: string) =>
       fetchApi<ApiResponse<null>>(`/api/scenarios/${id}`, { method: 'DELETE' }),
+    addStep: (id: string, data: {
+      stepOrder: number
+      delayMinutes?: number
+      messageType: 'text' | 'image' | 'template' | 'quick_reply'
+      messageContent: string
+      conditionType?: string | null
+      conditionValue?: string | null
+      nextStepOnFalse?: number | null
+    }) =>
+      fetchApi<ApiResponse<ScenarioStepApi>>(`/api/scenarios/${id}/steps`, {
+        method: 'POST',
+        body: JSON.stringify(data),
+      }),
+    updateStep: (id: string, stepId: string, data: Partial<{
+      stepOrder: number
+      delayMinutes: number
+      messageType: 'text' | 'image' | 'template' | 'quick_reply'
+      messageContent: string
+      conditionType: string | null
+      conditionValue: string | null
+      nextStepOnFalse: number | null
+    }>) =>
+      fetchApi<ApiResponse<ScenarioStepApi>>(`/api/scenarios/${id}/steps/${stepId}`, {
+        method: 'PUT',
+        body: JSON.stringify(data),
+      }),
+    deleteStep: (id: string, stepId: string) =>
+      fetchApi<ApiResponse<null>>(`/api/scenarios/${id}/steps/${stepId}`, { method: 'DELETE' }),
+    enrollments: (id: string) =>
+      fetchApi<ApiResponse<ScenarioEnrollmentApi[]>>(`/api/scenarios/${id}/enrollments`),
+    enroll: (id: string, friendId: string) =>
+      fetchApi<ApiResponse<unknown>>(`/api/scenarios/${id}/enroll/${friendId}`, { method: 'POST' }),
   },
   staff: {
     me: () =>
       fetchApi<ApiResponse<{ id: string; name: string; role: string }>>('/api/staff/me'),
     list: () =>
       fetchApi<ApiResponse<StaffMember[]>>('/api/staff'),
+  },
+}
+
+// ── Chat Operations & Snippets ──
+
+export interface ChatMessageApi {
+  id: string
+  direction: 'in' | 'out'
+  messageType: string
+  content: string
+  triggerSource?: string | null
+  createdAt: string
+}
+
+export interface ChatSnippet {
+  id: string
+  title: string
+  category: string
+  text: string
+}
+
+export const chatApi = {
+  listThreads: async (
+    params: {
+      search?: string
+      tagId?: string
+      chatStatus?: ChatStatus | ''
+      window?: 'open' | ''
+      hasIntake?: boolean
+      assignedStaffId?: string
+      limit?: number
+      offset?: number
+    } = {},
+    signal?: AbortSignal,
+  ): Promise<FollowerListResponse> => {
+    const qs = new URLSearchParams()
+    qs.set('sort', 'recent')
+    qs.set('limit', String(params.limit ?? 100))
+    if (params.offset) qs.set('offset', String(params.offset))
+    if (params.search?.trim()) qs.set('search', params.search.trim())
+    if (params.tagId) qs.set('tagId', params.tagId)
+    if (params.chatStatus) qs.set('chatStatus', params.chatStatus)
+    if (params.window) qs.set('window', params.window)
+    if (params.hasIntake) qs.set('hasIntake', '1')
+    if (params.assignedStaffId) qs.set('assignedStaffId', params.assignedStaffId)
+    const res = await fetchApi<ApiResponse<FollowerListResponse>>(`/api/friends?${qs.toString()}`, { signal })
+    return res.data ?? { items: [], total: 0, page: 1, limit: 100, hasNextPage: false }
+  },
+  getDetail: async (id: string, signal?: AbortSignal): Promise<FollowerDetailApi | null> => {
+    const res = await fetchApi<ApiResponse<FollowerDetailApi>>(`/api/friends/${encodeURIComponent(id)}`, { signal })
+    return res.data ?? null
+  },
+  listMessages: async (id: string, signal?: AbortSignal): Promise<ChatMessageApi[]> => {
+    const res = await fetchApi<ApiResponse<ChatMessageApi[]>>(`/api/friends/${encodeURIComponent(id)}/messages`, { signal })
+    return res.data ?? []
+  },
+  sendMessage: async (
+    id: string,
+    payload: { messageType?: 'text' | 'image' | 'template' | 'quick_reply'; content: string; richMessageId?: string },
+  ): Promise<void> => {
+    await fetchApi(`/api/friends/${encodeURIComponent(id)}/messages`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    })
+  },
+  updateChatState: async (
+    id: string,
+    patch: Partial<{ status: ChatStatus; assignedStaffId: string | null; notes: string; autoReplyPaused: boolean }>,
+  ): Promise<{
+    status: ChatStatus
+    assignedStaffId: string | null
+    notes: string
+    autoReplyPaused: boolean
+    updatedAt: string
+  }> => {
+    const res = await fetchApi<ApiResponse<{
+      status: ChatStatus
+      assignedStaffId: string | null
+      notes: string
+      autoReplyPaused: boolean
+      updatedAt: string
+    }>>(`/api/friends/${encodeURIComponent(id)}/chat-state`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    })
+    if (!res.data) throw new Error(res.error || 'チャット状態の更新に失敗しました')
+    return res.data
+  },
+  updateMetadata: async (id: string, metadata: Record<string, unknown>): Promise<FollowerApi> => {
+    const res = await fetchApi<ApiResponse<FollowerApi>>(`/api/friends/${encodeURIComponent(id)}/metadata`, {
+      method: 'PUT',
+      body: JSON.stringify(metadata),
+    })
+    if (!res.data) throw new Error(res.error || 'メタデータの更新に失敗しました')
+    return res.data
+  },
+}
+
+export const chatSnippetsApi = {
+  list: async (): Promise<ChatSnippet[]> => {
+    const res = await fetchApi<ApiResponse<ChatSnippet[]>>('/api/chat-snippets')
+    return res.data ?? []
+  },
+  save: async (items: ChatSnippet[]): Promise<ChatSnippet[]> => {
+    const res = await fetchApi<ApiResponse<ChatSnippet[]>>('/api/chat-snippets', {
+      method: 'PUT',
+      body: JSON.stringify({ snippets: items }),
+    })
+    return res.data ?? items
+  },
+}
+
+// ── Conversational Booking Intake ──
+
+export type IntakeStepType = 'choice' | 'text' | 'datetime' | 'tel' | 'email'
+
+export interface IntakeStep {
+  key: string
+  label: string
+  prompt: string
+  type: IntakeStepType
+  required: boolean
+  options?: string[]
+  placeholder?: string
+}
+
+export interface BookingIntakeFlowApi {
+  id: string
+  accountId: string
+  name: string
+  description: string | null
+  triggerKeyword: string | null
+  triggerPayload: string | null
+  introMessage: string
+  confirmMessage: string
+  completeMessage: string
+  cancelMessage: string
+  steps: IntakeStep[]
+  onCompleteTagId: string | null
+  onCompleteScenarioId: string | null
+  saveToMetadata: boolean
+  isActive: boolean
+  sessionCounts?: { inProgress: number; submitted: number; confirmed: number }
+  createdAt: string
+  updatedAt: string
+}
+
+export interface BookingIntakeSessionApi {
+  id: string
+  flowId: string
+  flowName?: string | null
+  accountId?: string
+  followerId: string | number
+  username?: string | null
+  displayName?: string | null
+  followerName?: string | null
+  followerUsername?: string | null
+  state: IntakeSessionState
+  currentStepIndex: number
+  answers: Record<string, string>
+  answerSummary?: Array<{ key: string; label: string; value: string | null }>
+  staffNote: string
+  assignedStaffId: string | null
+  startedBy: 'customer' | 'staff'
+  startedAt: string
+  submittedAt: string | null
+  updatedAt: string
+}
+
+export interface BookingIntakeSummary {
+  total: number
+  inProgress: number
+  confirming: number
+  submitted: number
+  confirmed: number
+  rescheduling: number
+  cancelled: number
+  expired: number
+}
+
+export interface BookingIntakeSessionsPage {
+  items: BookingIntakeSessionApi[]
+  total: number
+  limit: number
+  offset: number
+  hasMore: boolean
+  nextCursor: string | null
+}
+
+export const bookingIntakeApi = {
+  getSettings: async (): Promise<{ enabled: boolean }> => {
+    const res = await fetchApi<ApiResponse<{ enabled: boolean }>>('/api/booking-intake/settings')
+    return res.data ?? { enabled: false }
+  },
+  setSettings: async (enabled: boolean): Promise<{ enabled: boolean }> => {
+    const res = await fetchApi<ApiResponse<{ enabled: boolean }>>('/api/booking-intake/settings', {
+      method: 'POST',
+      body: JSON.stringify({ enabled }),
+    })
+    return res.data ?? { enabled }
+  },
+  summary: async (): Promise<BookingIntakeSummary> => {
+    const res = await fetchApi<ApiResponse<BookingIntakeSummary>>('/api/booking-intake/summary')
+    return (
+      res.data ?? {
+        total: 0,
+        inProgress: 0,
+        confirming: 0,
+        submitted: 0,
+        confirmed: 0,
+        rescheduling: 0,
+        cancelled: 0,
+        expired: 0,
+      }
+    )
+  },
+  listFlows: async (): Promise<BookingIntakeFlowApi[]> => {
+    const res = await fetchApi<ApiResponse<BookingIntakeFlowApi[]>>('/api/booking-intake/flows')
+    return res.data ?? []
+  },
+  createFlow: async (input: {
+    name: string
+    description?: string | null
+    triggerKeyword?: string | null
+    triggerPayload?: string | null
+    introMessage?: string
+    confirmMessage?: string
+    completeMessage?: string
+    cancelMessage?: string
+    steps: IntakeStep[]
+    onCompleteTagId?: string | null
+    onCompleteScenarioId?: string | null
+    saveToMetadata?: boolean
+    isActive?: boolean
+  }): Promise<BookingIntakeFlowApi> => {
+    const res = await fetchApi<ApiResponse<BookingIntakeFlowApi>>('/api/booking-intake/flows', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    })
+    if (!res.data) throw new Error(res.error || '予約聴取フローの作成に失敗しました')
+    return res.data
+  },
+  updateFlow: async (
+    id: string,
+    patch: Partial<{
+      name: string
+      description: string | null
+      triggerKeyword: string | null
+      triggerPayload: string | null
+      introMessage: string
+      confirmMessage: string
+      completeMessage: string
+      cancelMessage: string
+      steps: IntakeStep[]
+      onCompleteTagId: string | null
+      onCompleteScenarioId: string | null
+      saveToMetadata: boolean
+      isActive: boolean
+    }>,
+  ): Promise<BookingIntakeFlowApi> => {
+    const res = await fetchApi<ApiResponse<BookingIntakeFlowApi>>(`/api/booking-intake/flows/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(patch),
+    })
+    if (!res.data) throw new Error(res.error || '予約聴取フローの更新に失敗しました')
+    return res.data
+  },
+  deleteFlow: async (id: string): Promise<void> => {
+    await fetchApi<ApiResponse<null>>(`/api/booking-intake/flows/${encodeURIComponent(id)}`, { method: 'DELETE' })
+  },
+  listSessionsPage: async (
+    params: { state?: string; followerId?: string; flowId?: string; limit?: number; offset?: number; before?: string | null } = {},
+  ): Promise<BookingIntakeSessionsPage> => {
+    const qs = new URLSearchParams()
+    if (params.state) qs.set('state', params.state)
+    if (params.followerId) qs.set('followerId', params.followerId)
+    if (params.flowId) qs.set('flowId', params.flowId)
+    if (params.limit !== undefined) qs.set('limit', String(params.limit))
+    if (params.before) qs.set('before', params.before)
+    else if (params.offset !== undefined && params.offset > 0) qs.set('offset', String(params.offset))
+    const q = qs.toString()
+    const res = await fetchApi<
+      ApiResponse<BookingIntakeSessionApi[]> & {
+        meta?: { total: number; limit: number; offset: number; hasMore: boolean; nextCursor?: string | null }
+      }
+    >(`/api/booking-intake/sessions${q ? `?${q}` : ''}`)
+    const items = res.data ?? []
+    const limit = res.meta?.limit ?? params.limit ?? 50
+    const offset = res.meta?.offset ?? params.offset ?? 0
+    const total = res.meta?.total ?? offset + items.length
+    const hasMore = res.meta?.hasMore ?? false
+    const nextCursor = res.meta?.nextCursor ?? null
+    return { items, total, limit, offset, hasMore, nextCursor }
+  },
+  listSessions: async (
+    params: { state?: string; followerId?: string; flowId?: string; limit?: number; offset?: number; before?: string | null } = {},
+  ): Promise<BookingIntakeSessionApi[]> => {
+    const page = await bookingIntakeApi.listSessionsPage(params)
+    return page.items
+  },
+  startSession: async (input: { flowId: string; followerId: string }): Promise<BookingIntakeSessionApi> => {
+    const res = await fetchApi<ApiResponse<BookingIntakeSessionApi>>('/api/booking-intake/sessions/start', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    })
+    if (!res.data) throw new Error(res.error || '予約聴取の開始に失敗しました')
+    return res.data
+  },
+  updateSession: async (
+    id: string,
+    patch: Partial<{ state: 'submitted' | 'confirmed' | 'rescheduling' | 'cancelled'; staffNote: string; assignedStaffId: string | null }>,
+  ): Promise<BookingIntakeSessionApi> => {
+    const res = await fetchApi<ApiResponse<BookingIntakeSessionApi>>(`/api/booking-intake/sessions/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    })
+    if (!res.data) throw new Error(res.error || '受付状態の更新に失敗しました')
+    return res.data
+  },
+}
+
+// ── Messenger Profile (Ice Breakers / Persistent Menu / Greeting) ──
+
+export interface IceBreakerItem {
+  question: string
+  payload: string
+}
+
+export interface PersistentMenuAction {
+  type: 'postback' | 'web_url'
+  title: string
+  payload?: string
+  url?: string
+}
+
+export const messengerProfileApi = {
+  get: async (fields = 'ice_breakers,persistent_menu,greeting'): Promise<Record<string, unknown>> => {
+    const res = await fetchApi<ApiResponse<Record<string, unknown>>>(`/api/messenger-profile?fields=${encodeURIComponent(fields)}`)
+    return res.data ?? {}
+  },
+  set: async (payload: Record<string, unknown>): Promise<unknown> => {
+    const res = await fetchApi<ApiResponse<unknown>>('/api/messenger-profile', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    })
+    return res.data
+  },
+  remove: async (fields: string): Promise<unknown> => {
+    const res = await fetchApi<ApiResponse<unknown>>(`/api/messenger-profile?fields=${encodeURIComponent(fields)}`, {
+      method: 'DELETE',
+    })
+    return res.data
+  },
+}
+
+// ── Comment Auto-Moderation (NG words / auto-hide) ──
+
+export interface CommentModerationSettingsApi {
+  enabled: boolean
+  words: string[]
+  mediaIds: string[] | null
+}
+
+export interface HiddenCommentEntryApi {
+  commentId: string
+  mediaId: string | null
+  username: string | null
+  matchedWord: string
+  textSnippet: string
+  hiddenAt: string
+  undoneAt: string | null
+}
+
+export const commentModerationApi = {
+  get: async (): Promise<{ settings: CommentModerationSettingsApi; hidden: HiddenCommentEntryApi[] }> => {
+    const res = await fetchApi<ApiResponse<{ settings: CommentModerationSettingsApi; hidden: HiddenCommentEntryApi[] }>>('/api/comment-moderation')
+    return res.data ?? { settings: { enabled: false, words: [], mediaIds: null }, hidden: [] }
+  },
+  save: async (settings: CommentModerationSettingsApi): Promise<CommentModerationSettingsApi> => {
+    const res = await fetchApi<ApiResponse<CommentModerationSettingsApi>>('/api/comment-moderation', {
+      method: 'PUT',
+      body: JSON.stringify(settings),
+    })
+    return res.data ?? settings
+  },
+  unhide: async (commentId: string): Promise<void> => {
+    await fetchApi('/api/comment-moderation/unhide', {
+      method: 'POST',
+      body: JSON.stringify({ commentId }),
+    })
+  },
+}
+
+// ── Staff Management & Directory ──
+
+export interface StaffDirectoryEntry {
+  id: string
+  name: string
+  role: 'owner' | 'admin' | 'staff'
+  isActive: boolean
+}
+
+export interface StaffMemberApi {
+  id: string
+  name: string
+  email: string | null
+  role: 'owner' | 'admin' | 'staff'
+  apiKey: string
+  isActive: boolean
+  createdAt: string
+  updatedAt: string
+}
+
+export const staffAdminApi = {
+  directory: async (): Promise<StaffDirectoryEntry[]> => {
+    const res = await fetchApi<ApiResponse<StaffDirectoryEntry[]>>('/api/staff/directory')
+    return res.data ?? []
+  },
+  list: async (): Promise<StaffMemberApi[]> => {
+    const res = await fetchApi<ApiResponse<StaffMemberApi[]>>('/api/staff')
+    return res.data ?? []
+  },
+  create: async (input: { name: string; email?: string; role: 'owner' | 'admin' | 'staff' }): Promise<StaffMemberApi> => {
+    const res = await fetchApi<ApiResponse<StaffMemberApi>>('/api/staff', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    })
+    if (!res.data) throw new Error(res.error || 'スタッフの作成に失敗しました')
+    return res.data
+  },
+  update: async (
+    id: string,
+    patch: Partial<{ name: string; email: string | null; role: 'owner' | 'admin' | 'staff'; isActive: boolean }>,
+  ): Promise<StaffMemberApi> => {
+    const res = await fetchApi<ApiResponse<StaffMemberApi>>(`/api/staff/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    })
+    if (!res.data) throw new Error(res.error || 'スタッフの更新に失敗しました')
+    return res.data
+  },
+  remove: async (id: string): Promise<void> => {
+    await fetchApi(`/api/staff/${encodeURIComponent(id)}`, { method: 'DELETE' })
+  },
+  regenerateKey: async (id: string): Promise<string> => {
+    const res = await fetchApi<ApiResponse<{ apiKey: string }>>(`/api/staff/${encodeURIComponent(id)}/regenerate-key`, {
+      method: 'POST',
+    })
+    if (!res.data?.apiKey) throw new Error(res.error || 'APIキーの再発行に失敗しました')
+    return res.data.apiKey
+  },
+}
+
+// ── Tracked Links ──
+
+export interface TrackedLinkApi {
+  id: string
+  name: string
+  originalUrl: string
+  trackingUrl: string
+  tagId: string | null
+  scenarioId: string | null
+  isActive: boolean
+  clickCount: number
+  createdAt: string
+  updatedAt: string
+  clicks?: Array<{
+    id: string
+    friendId: string | null
+    friendDisplayName: string | null
+    clickedAt: string
+  }>
+}
+
+export const trackedLinksApi = {
+  list: async (): Promise<TrackedLinkApi[]> => {
+    const res = await fetchApi<ApiResponse<TrackedLinkApi[]>>('/api/tracked-links')
+    return res.data ?? []
+  },
+  get: async (id: string): Promise<TrackedLinkApi | null> => {
+    const res = await fetchApi<ApiResponse<TrackedLinkApi>>(`/api/tracked-links/${encodeURIComponent(id)}`)
+    return res.data ?? null
+  },
+  create: async (input: { name: string; originalUrl: string; tagId?: string | null; scenarioId?: string | null }): Promise<TrackedLinkApi> => {
+    const res = await fetchApi<ApiResponse<TrackedLinkApi>>('/api/tracked-links', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    })
+    if (!res.data) throw new Error(res.error || '計測リンクの作成に失敗しました')
+    return res.data
+  },
+  remove: async (id: string): Promise<void> => {
+    await fetchApi(`/api/tracked-links/${encodeURIComponent(id)}`, { method: 'DELETE' })
+  },
+}
+
+// ── Meta Data Deletion Queue (owner only) ──
+
+export interface DataDeletionRequestApi {
+  code: string
+  meta_user_id: string | null
+  status: 'pending_identity' | 'completed'
+  requested_at: string
+}
+
+export const dataDeletionApi = {
+  list: async (): Promise<DataDeletionRequestApi[]> => {
+    const res = await fetchApi<ApiResponse<DataDeletionRequestApi[]>>('/api/data-deletion')
+    return res.data ?? []
+  },
+  resolve: async (code: string, body: { accountId: string; followerId?: number; identityVerified: boolean }): Promise<void> => {
+    await fetchApi(`/api/data-deletion/${encodeURIComponent(code)}/resolve`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    })
+  },
+}
+
+// ── Structured Connection Health & App Webhook Repair ──
+
+export interface ConnectionHealthCheckItem {
+  id: string
+  status: 'ok' | 'warn' | 'fail' | 'unknown' | 'skipped'
+  summary: string
+  detail?: string
+  action?: string | null
+  [key: string]: unknown
+}
+
+export interface ConnectionHealthAccountReport {
+  accountId: string
+  username: string | null
+  checkedAt: string
+  overall: 'ok' | 'warn' | 'fail' | 'unknown'
+  checks: ConnectionHealthCheckItem[]
+  nextActions?: Array<{ id?: string; priority?: string; summary?: string; action?: string; accountId?: string }>
+}
+
+export interface ConnectionHealthAggregate {
+  checkedAt: string
+  accounts: ConnectionHealthAccountReport[]
+  nextActions: Array<{ id?: string; priority?: string; summary?: string; action?: string; accountId?: string; username?: string | null }>
+}
+
+export const connectionHealthApi = {
+  getAll: async (refresh = false): Promise<ConnectionHealthAggregate | null> => {
+    const qs = refresh ? '?refresh=true' : ''
+    const res = await fetchApi<ApiResponse<ConnectionHealthAggregate>>(`/api/connection-health${qs}`)
+    return res.data ?? null
+  },
+  appWebhook: async (accountId: string): Promise<Record<string, unknown> | null> => {
+    const res = await fetchApi<ApiResponse<Record<string, unknown>>>(`/api/accounts/${encodeURIComponent(accountId)}/app-webhook`)
+    return res.data ?? null
+  },
+  fixAppWebhook: async (accountId: string): Promise<Record<string, unknown> | null> => {
+    const res = await fetchApi<ApiResponse<Record<string, unknown>>>(`/api/accounts/${encodeURIComponent(accountId)}/fix-app-webhook`, {
+      method: 'POST',
+      body: JSON.stringify({}),
+    })
+    return res.data ?? null
   },
 }

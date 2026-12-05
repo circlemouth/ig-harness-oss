@@ -190,12 +190,56 @@ export function RichBlocksCompact({ blocks }: { blocks: RichMessageBlock[] }): J
               key={idx}
               src={block.url}
               alt={block.alt ?? ''}
-              className="max-w-[160px] rounded-xl border border-kumo-line"
+              className="max-w-[180px] rounded-xl border border-gray-200 object-cover"
             />
           )
         }
+        if (block.type === 'carousel') {
+          return (
+            <div key={idx} className="flex gap-1.5 overflow-x-auto pb-1">
+              {block.cards.map((card, ci) => (
+                <div key={ci} className="shrink-0 w-[160px] border border-gray-200 rounded-xl overflow-hidden bg-white text-gray-900">
+                  {card.image_url && (
+                    // eslint-disable-next-line @next/next/no-img-element
+                    <img src={card.image_url} alt="" className="w-full h-14 object-cover" />
+                  )}
+                  <div className="px-2 py-1.5">
+                    <p className="text-xs font-semibold line-clamp-1">{card.title}</p>
+                    {card.subtitle && <p className="text-[10px] text-gray-500 line-clamp-1">{card.subtitle}</p>}
+                  </div>
+                  {card.buttons.length > 0 && (
+                    <div className="flex flex-wrap gap-1 px-2 pb-1.5">
+                      {card.buttons.map((btn, bi) => (
+                        <span key={bi} className="text-[10px] px-1.5 py-0.5 rounded-full border border-[#0095F6]/50 text-[#0095F6]">
+                          {btn.label}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          )
+        }
+        if (block.type === 'quick_replies') {
+          return (
+            <div key={idx} className="space-y-1.5">
+              <p className="text-[13px] whitespace-pre-wrap break-words leading-relaxed">{block.text}</p>
+              <div className="flex flex-wrap gap-1">
+                {block.replies.map((r, ri) => (
+                  <span
+                    key={ri}
+                    className="text-[11px] px-2 py-0.5 rounded-full border border-[#0095F6]/50 bg-white text-[#0095F6]"
+                  >
+                    {r.label}
+                  </span>
+                ))}
+              </div>
+            </div>
+          )
+        }
         return (
-          <span key={idx} className="text-[11px] text-kumo-subtle">[{block.type}]</span>
+          <span key={idx} className="text-[11px] text-kumo-subtle">[{(block as { type?: string }).type ?? 'block'}]</span>
         )
       })}
     </div>

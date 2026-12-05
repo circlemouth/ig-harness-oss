@@ -69,6 +69,26 @@ staff.get('/api/staff/me', async (c) => {
   }
 });
 
+// GET /api/staff/directory — any authenticated role (MUST be before /:id).
+// Minimal roster for assignment pickers: never exposes email or API keys.
+staff.get('/api/staff/directory', async (c) => {
+  try {
+    const members = await getStaffMembers(c.env.DB);
+    return c.json({
+      success: true,
+      data: members.map((m) => ({
+        id: m.id,
+        name: m.name,
+        role: m.role,
+        isActive: Boolean(m.is_active),
+      })),
+    });
+  } catch (err) {
+    console.error('GET /api/staff/directory error:', err);
+    return c.json({ success: false, error: 'Internal server error' }, 500);
+  }
+});
+
 // GET /api/staff — owner only. List all staff with masked API keys.
 staff.get('/api/staff', requireRole('owner'), async (c) => {
   try {

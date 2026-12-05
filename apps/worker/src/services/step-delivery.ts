@@ -11,6 +11,7 @@ import { InstagramApiError, type InstagramClient } from '@ig-harness/ig-sdk';
 import { jitterDeliveryTime, addJitter, sleep } from './delivery-timing.js';
 import { recordDmFailure } from '../lib/health.js';
 import { isOutboundPaused } from './human-touch.js';
+import { isAutoReplyPaused } from './chat-state.js';
 import { getDeliveryWindowJst, isWithinWindow, enforceWindow, type DeliveryWindow } from '@ig-harness/db';
 
 /**
@@ -84,6 +85,8 @@ export async function processSingleDelivery(
     await completeFriendScenario(db, fs.id);
     return;
   }
+  // Per-conversation staff pause: leave the scheduled step active so it resumes after unpausing.
+  if (await isAutoReplyPaused(db, friend.id)) return;
   const eligibility = await messagingEligibility(db, friend.id, friend.account_id ?? undefined);
   if (eligibility !== 'eligible') {
     await db.prepare("UPDATE follower_scenarios SET status='completed', next_step_at=NULL, end_reason=?, updated_at=? WHERE id=? AND status='active'").bind(eligibility === 'standby' ? 'standby' : 'window_expired',new Date().toISOString(),fs.id).run();

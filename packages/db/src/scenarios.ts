@@ -95,7 +95,11 @@ export interface CreateScenarioInput {
   name: string;
   description?: string | null;
   triggerType: ScenarioTriggerType;
+  triggerKeyword?: string | null;
   triggerTagId?: string | null;
+  lineAccountId?: string | null;
+  /** Defaults to active (1) to preserve historical behaviour. */
+  isActive?: boolean;
   /** Owning IG business account (ig_accounts.id). */
   accountId?: string;
 }
@@ -104,34 +108,35 @@ export async function createScenario(
   db: D1Database,
   input: CreateScenarioInput,
 ): Promise<Scenario> {
-  const id = crypto.randomUUID();
+  // scenarios.id is INTEGER PRIMARY KEY AUTOINCREMENT: let SQLite assign it
+  // (never bind a UUID string) and read the row back with RETURNING.
   const now = jstNow();
 
-  await db
+  const row = await db
     .prepare(
-      `INSERT INTO scenarios (id, name, description, trigger_type, trigger_tag_id, is_active, account_id, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?)`,
+      `INSERT INTO scenarios (name, description, trigger_type, trigger_keyword, trigger_tag_id, line_account_id, is_active, account_id, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       RETURNING *`,
     )
     .bind(
-      id,
       input.name,
       input.description ?? null,
       input.triggerType,
+      input.triggerKeyword ?? null,
       input.triggerTagId ?? null,
+      input.lineAccountId ?? null,
+      input.isActive === false ? 0 : 1,
       input.accountId ?? null,
       now,
       now,
     )
-    .run();
+    .first<Scenario>();
 
-  return (await db
-    .prepare(`SELECT * FROM scenarios WHERE id = ?`)
-    .bind(id)
-    .first<Scenario>())!;
+  return row!;
 }
 
 export type UpdateScenarioInput = Partial<
-  Pick<Scenario, 'name' | 'description' | 'trigger_type' | 'trigger_tag_id' | 'is_active'>
+  Pick<Scenario, 'name' | 'description' | 'trigger_type' | 'trigger_keyword' | 'trigger_tag_id' | 'line_account_id' | 'is_active'>
 >;
 
 export async function updateScenario(
@@ -155,9 +160,17 @@ export async function updateScenario(
     fields.push('trigger_type = ?');
     values.push(updates.trigger_type);
   }
+  if (updates.trigger_keyword !== undefined) {
+    fields.push('trigger_keyword = ?');
+    values.push(updates.trigger_keyword);
+  }
   if (updates.trigger_tag_id !== undefined) {
     fields.push('trigger_tag_id = ?');
     values.push(updates.trigger_tag_id);
+  }
+  if (updates.line_account_id !== undefined) {
+    fields.push('line_account_id = ?');
+    values.push(updates.line_account_id);
   }
   if (updates.is_active !== undefined) {
     fields.push('is_active = ?');
@@ -209,16 +222,16 @@ export async function createScenarioStep(
   db: D1Database,
   input: CreateScenarioStepInput,
 ): Promise<ScenarioStep> {
-  const id = crypto.randomUUID();
+  // scenario_steps.id is INTEGER PRIMARY KEY AUTOINCREMENT — no explicit id.
   const now = jstNow();
 
-  await db
+  const row = await db
     .prepare(
-      `INSERT INTO scenario_steps (id, scenario_id, step_order, delay_minutes, message_type, body, condition_type, condition_value, next_step_on_false, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO scenario_steps (scenario_id, step_order, delay_minutes, message_type, body, condition_type, condition_value, next_step_on_false, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+       RETURNING *`,
     )
     .bind(
-      id,
       input.scenarioId,
       input.stepOrder,
       input.delayMinutes ?? 0,
@@ -229,12 +242,9 @@ export async function createScenarioStep(
       input.nextStepOnFalse ?? null,
       now,
     )
-    .run();
+    .first<ScenarioStep>();
 
-  return (await db
-    .prepare(`SELECT * FROM scenario_steps WHERE id = ?`)
-    .bind(id)
-    .first<ScenarioStep>())!;
+  return row!;
 }
 
 export type UpdateScenarioStepInput = Partial<
@@ -321,7 +331,6 @@ export async function enrollFriendInScenario(
   friendId: string | number,
   scenarioId: string,
 ): Promise<FriendScenario> {
-  const id = crypto.randomUUID();
   const now = jstNow();
 
   // Get the first step to calculate next_step_at

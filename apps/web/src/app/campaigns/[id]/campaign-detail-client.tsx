@@ -481,8 +481,169 @@ export default function CampaignDetailClient() {
         </div>
       </section>
 
+      <GateAdvancedOptionsAndDeliveries gate={gate} onUpdated={load} />
+
       {gate.trigger_type === 'comment_on_post' && <RecentReplyFailures />}
     </div>
+  )
+}
+
+function GateAdvancedOptionsAndDeliveries({
+  gate,
+  onUpdated,
+}: {
+  gate: EngagementGate
+  onUpdated: () => Promise<void>
+}) {
+  const [allowRepeat, setAllowRepeat] = useState(Boolean(gate.allow_repeat))
+  const [maxLoops, setMaxLoops] = useState(String(gate.max_loops ?? 0))
+  const [saving, setSaving] = useState(false)
+  const [saveMsg, setSaveMsg] = useState('')
+  const [deliveries, setDeliveries] = useState<Array<{
+    id: string
+    follower_id: number
+    igsid: string
+    username?: string | null
+    status: string
+    loop_count: number
+    triggered_at: string
+    delivered_at?: string | null
+    end_reason?: string | null
+  }> | null>(null)
+  const [showDeliveries, setShowDeliveries] = useState(false)
+
+  useEffect(() => {
+    setAllowRepeat(Boolean(gate.allow_repeat))
+    setMaxLoops(String(gate.max_loops ?? 0))
+  }, [gate.allow_repeat, gate.max_loops])
+
+  const handleSave = async () => {
+    setSaving(true)
+    setSaveMsg('')
+    try {
+      await engagementGatesApi.update(gate.id, {
+        allow_repeat: allowRepeat ? 1 : 0,
+        max_loops: Math.max(0, Number(maxLoops) || 0),
+      })
+      setSaveMsg('配信オプションを保存しました')
+      await onUpdated()
+    } catch {
+      setSaveMsg('保存に失敗しました')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const toggleDeliveries = async () => {
+    if (showDeliveries) {
+      setShowDeliveries(false)
+      return
+    }
+    setShowDeliveries(true)
+    if (deliveries === null) {
+      try {
+        setDeliveries(await engagementGatesApi.deliveries(gate.id))
+      } catch {
+        setDeliveries([])
+      }
+    }
+  }
+
+  return (
+    <section className="mt-6 bg-white rounded-xl border border-gray-200 p-5 space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <h2 className="text-sm font-bold text-gray-900">詳細オプション・フォロワー別配信ログ</h2>
+          <p className="text-xs text-gray-500 mt-0.5">
+            同一フォロワーの再発火許可（allow_repeat）やフォロー再確認の上限回数（max_loops）と個別配信履歴を確認できます。
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={toggleDeliveries}
+          className="px-3 py-1.5 text-xs font-medium rounded-lg border border-gray-200 bg-white text-gray-700 hover:bg-gray-50"
+        >
+          {showDeliveries ? '配信ログを閉じる' : 'フォロワー別配信ログを表示'}
+        </button>
+      </div>
+
+      <div className="flex flex-wrap items-center gap-4 text-xs bg-[#f9fafb] border border-gray-200 rounded-lg p-3.5">
+        <label className="inline-flex items-center gap-2 text-gray-800 cursor-pointer">
+          <input
+            type="checkbox"
+            checked={allowRepeat}
+            onChange={(e) => setAllowRepeat(e.target.checked)}
+          />
+          同じフォロワーの再トリガーを許可する（allow_repeat）
+        </label>
+        <div className="flex items-center gap-2">
+          <label className="text-gray-600">フォロー確認ループ上限（0 = 無制限）:</label>
+          <input
+            type="number"
+            min={0}
+            max={20}
+            value={maxLoops}
+            onChange={(e) => setMaxLoops(e.target.value)}
+            className="w-16 px-2 py-1 border border-gray-200 rounded bg-white tabular-nums"
+          />
+        </div>
+        <button
+          type="button"
+          disabled={saving}
+          onClick={handleSave}
+          className="px-3 py-1.5 rounded-lg font-semibold text-white bg-[#E1306C] hover:opacity-90 disabled:opacity-50"
+        >
+          {saving ? '保存中...' : 'オプションを保存'}
+        </button>
+        {saveMsg && <span className="text-emerald-700 font-medium">{saveMsg}</span>}
+      </div>
+
+      {showDeliveries && (
+        <div className="overflow-x-auto">
+          {deliveries === null ? (
+            <p className="text-xs text-gray-400">読み込み中...</p>
+          ) : deliveries.length === 0 ? (
+            <p className="text-xs text-gray-400">配信ログはまだありません</p>
+          ) : (
+            <table className="w-full text-xs">
+              <thead>
+                <tr className="text-left text-[11px] text-gray-500 border-b border-gray-200">
+                  <th className="py-2 pr-3 font-medium">フォロワー</th>
+                  <th className="py-2 pr-3 font-medium">ステータス</th>
+                  <th className="py-2 pr-3 font-medium">ループ回数</th>
+                  <th className="py-2 pr-3 font-medium">発火日時</th>
+                  <th className="py-2 font-medium text-right">操作</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-gray-100">
+                {deliveries.slice(0, 50).map((d) => (
+                  <tr key={d.id}>
+                    <td className="py-2 pr-3 font-medium text-gray-900">
+                      {d.username ? `@${d.username}` : `フォロワー #${d.follower_id}`}
+                    </td>
+                    <td className="py-2 pr-3">
+                      <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-gray-100 text-gray-700">
+                        {d.status}{d.end_reason ? ` (${d.end_reason})` : ''}
+                      </span>
+                    </td>
+                    <td className="py-2 pr-3 tabular-nums">{d.loop_count}</td>
+                    <td className="py-2 pr-3 text-gray-500 tabular-nums">{formatDateTime(d.triggered_at)}</td>
+                    <td className="py-2 text-right">
+                      <Link
+                        href={`/chats?friendId=${encodeURIComponent(String(d.follower_id))}`}
+                        className="text-[#E1306C] hover:underline font-medium"
+                      >
+                        チャット
+                      </Link>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          )}
+        </div>
+      )}
+    </section>
   )
 }
 

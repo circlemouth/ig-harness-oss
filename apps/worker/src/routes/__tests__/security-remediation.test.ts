@@ -47,8 +47,10 @@ it('stores staff hashes and blocks staff sends/configuration before route side e
   expect(stored).not.toBe(staff.api_key); expect(stored).toMatch(/^sha256:/);
   expect((await getStaffByApiKey(db, staff.api_key))?.id).toBe(staff.id);
   expect(await getStaffByApiKey(db, stored as string)).toBeNull();
-  for (const path of ['/api/broadcasts/1/send','/api/friends/1/messages','/api/media-posts','/api/scenarios']) expect((await request(path, { method: 'POST', headers: { Authorization: `Bearer ${staff.api_key}` } })).status).toBe(403);
+  for (const path of ['/api/broadcasts/1/send','/api/media-posts','/api/scenarios','/api/chat-snippets','/api/booking-intake/flows']) expect((await request(path, { method: 'POST', headers: { Authorization: `Bearer ${staff.api_key}` } })).status).toBe(403);
   expect((await request('/api/integrations/line-harness/config', { headers: { Authorization: `Bearer ${staff.api_key}` } })).status).toBe(403);
+  // Customer-care replies are the one send the staff role is allowed (it then fails on the unknown follower, not on RBAC).
+  expect((await request('/api/friends/1/messages', { method: 'POST', headers: { Authorization: `Bearer ${staff.api_key}` } })).status).not.toBe(403);
 });
 it('verifies deletion HMAC, records a truthful status and purges only the verified subject', async () => {
   const { request, sqlite } = await fixture();

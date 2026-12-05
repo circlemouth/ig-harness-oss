@@ -8,6 +8,7 @@ import type { UserProfile, RichMessageBlock, RichMessageContext } from '@ig-harn
 import { resolveLineCrossLinkUrl, type IgAccountRef } from './line-cross-link.js';
 import { recordDmFailure } from '../lib/health.js';
 import { isOutboundPaused } from './human-touch.js';
+import { isAutoReplyPaused } from './chat-state.js';
 
 /**
  * Compute the outbound reward URL for one recipient, optionally rewritten
@@ -570,34 +571,65 @@ export async function processFollowupDrip(
   const now = new Date().toISOString().slice(0, 19) + 'Z';
   // When accountId is given, scope the due extraction to deliveries whose
   // gate belongs to that IG account (multi-account cron loop).
-  const due = accountId
-    ? await db
-        .prepare(
-          `SELECT gd.* FROM gate_deliveries gd
-           JOIN engagement_gates g ON g.id = gd.gate_id AND g.account_id = ?
-           WHERE gd.status = 'delivered'
-             AND gd.next_followup_at IS NOT NULL
-             AND gd.next_followup_at <= ?
-           ORDER BY gd.next_followup_at ASC
-           LIMIT ?`,
-        )
-        .bind(accountId, now, maxPerTick)
-        .all<GateDelivery>()
-    : await db
-        .prepare(
-          `SELECT * FROM gate_deliveries
-           WHERE status = 'delivered'
-             AND next_followup_at IS NOT NULL
-             AND next_followup_at <= ?
-           ORDER BY next_followup_at ASC
-           LIMIT ?`,
-        )
-        .bind(now, maxPerTick)
-        .all<GateDelivery>();
+  let due: { results: GateDelivery[] };
+  try {
+    due = accountId
+      ? await db
+          .prepare(
+            `SELECT gd.* FROM gate_deliveries gd
+             JOIN engagement_gates g ON g.id = gd.gate_id AND g.account_id = ?
+             WHERE gd.status = 'delivered'
+               AND gd.next_followup_at IS NOT NULL
+               AND gd.next_followup_at <= ?
+               AND NOT EXISTS (SELECT 1 FROM follower_chat_state cs WHERE cs.follower_id = gd.follower_id AND cs.auto_reply_paused = 1)
+             ORDER BY gd.next_followup_at ASC
+             LIMIT ?`,
+          )
+          .bind(accountId, now, maxPerTick)
+          .all<GateDelivery>()
+      : await db
+          .prepare(
+            `SELECT gd.* FROM gate_deliveries gd
+             WHERE gd.status = 'delivered'
+               AND gd.next_followup_at IS NOT NULL
+               AND gd.next_followup_at <= ?
+               AND NOT EXISTS (SELECT 1 FROM follower_chat_state cs WHERE cs.follower_id = gd.follower_id AND cs.auto_reply_paused = 1)
+             ORDER BY gd.next_followup_at ASC
+             LIMIT ?`,
+          )
+          .bind(now, maxPerTick)
+          .all<GateDelivery>();
+  } catch {
+    due = accountId
+      ? await db
+          .prepare(
+            `SELECT gd.* FROM gate_deliveries gd
+             JOIN engagement_gates g ON g.id = gd.gate_id AND g.account_id = ?
+             WHERE gd.status = 'delivered'
+               AND gd.next_followup_at IS NOT NULL
+               AND gd.next_followup_at <= ?
+             ORDER BY gd.next_followup_at ASC
+             LIMIT ?`,
+          )
+          .bind(accountId, now, maxPerTick)
+          .all<GateDelivery>()
+      : await db
+          .prepare(
+            `SELECT * FROM gate_deliveries
+             WHERE status = 'delivered'
+               AND next_followup_at IS NOT NULL
+               AND next_followup_at <= ?
+             ORDER BY next_followup_at ASC
+             LIMIT ?`,
+          )
+          .bind(now, maxPerTick)
+          .all<GateDelivery>();
+  }
 
   let sent = 0;
   let skipped = 0;
   for (const d of due.results) {
+    if (await isAutoReplyPaused(db, d.follower_id)) { skipped++; continue; }
     const gate = await getEngagementGate(db, d.gate_id);
     if (!gate) {
       await updateGateDelivery(db, d.id, { next_followup_at: null });

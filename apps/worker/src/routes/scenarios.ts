@@ -24,6 +24,20 @@ import type { Env } from '../index.js';
 
 const scenarios = new Hono<Env>();
 
+/**
+ * scenarios.trigger_type has a DB CHECK (dm_keyword | comment | manual |
+ * follower_add) that an additive migration cannot widen. The legacy admin UI
+ * and SDK send `friend_add`, which is the same trigger as `follower_add`.
+ * Returns null for a value the database could never store.
+ */
+const DB_TRIGGER_TYPES = ['dm_keyword', 'comment', 'manual', 'follower_add'] as const;
+function toDbTriggerType(value: string | undefined): ScenarioTriggerType | null | undefined {
+  if (value === undefined) return undefined;
+  const mapped = value === 'friend_add' ? 'follower_add' : value;
+  return (DB_TRIGGER_TYPES as readonly string[]).includes(mapped) ? (mapped as ScenarioTriggerType) : null;
+}
+const INVALID_TRIGGER = `triggerType must be one of ${DB_TRIGGER_TYPES.join(', ')} (friend_add is accepted as follower_add)`;
+
 /** Convert D1 snake_case Scenario row to shared camelCase shape */
 function serializeScenario(row: DbScenario) {
   return {
@@ -31,7 +45,9 @@ function serializeScenario(row: DbScenario) {
     name: row.name,
     description: row.description,
     triggerType: row.trigger_type,
+    triggerKeyword: row.trigger_keyword ?? null,
     triggerTagId: row.trigger_tag_id,
+    lineAccountId: row.line_account_id ?? null,
     isActive: Boolean(row.is_active),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
@@ -135,7 +151,8 @@ scenarios.post('/api/scenarios', async (c) => {
     const body = await c.req.json<{
       name: string;
       description?: string | null;
-      triggerType: ScenarioTriggerType;
+      triggerType: string;
+      triggerKeyword?: string | null;
       triggerTagId?: string | null;
       isActive?: boolean;
       lineAccountId?: string | null;
@@ -144,26 +161,19 @@ scenarios.post('/api/scenarios', async (c) => {
     if (!body.name || !body.triggerType) {
       return c.json({ success: false, error: 'name and triggerType are required' }, 400);
     }
+    const triggerType = toDbTriggerType(body.triggerType);
+    if (!triggerType) return c.json({ success: false, error: INVALID_TRIGGER }, 400);
 
-    let scenario = await createScenario(c.env.DB, {
+    const scenario = await createScenario(c.env.DB, {
       name: body.name,
       description: body.description ?? null,
-      triggerType: body.triggerType,
+      triggerType,
+      triggerKeyword: body.triggerKeyword?.trim() || null,
       triggerTagId: body.triggerTagId ?? null,
+      lineAccountId: body.lineAccountId || null,
+      isActive: body.isActive !== false,
       accountId: account.id,
     });
-
-    // Save line_account_id if provided
-    if (body.lineAccountId) {
-      await c.env.DB.prepare(`UPDATE scenarios SET line_account_id = ? WHERE id = ?`)
-        .bind(body.lineAccountId, scenario.id).run();
-    }
-
-    // createScenario() always sets is_active=1; override if the caller requested inactive
-    if (body.isActive === false) {
-      const updated = await updateScenario(c.env.DB, scenario.id, { is_active: 0 });
-      if (updated) scenario = updated;
-    }
 
     return c.json({ success: true, data: serializeScenario(scenario) }, 201);
   } catch (err) {
@@ -179,15 +189,20 @@ scenarios.put('/api/scenarios/:id', async (c) => {
     const body = await c.req.json<{
       name?: string;
       description?: string | null;
-      triggerType?: ScenarioTriggerType;
+      triggerType?: string;
+      triggerKeyword?: string | null;
       triggerTagId?: string | null;
       isActive?: boolean;
     }>();
 
+    const triggerType = toDbTriggerType(body.triggerType);
+    if (triggerType === null) return c.json({ success: false, error: INVALID_TRIGGER }, 400);
+
     const updated = await updateScenario(c.env.DB, id, {
       name: body.name,
       description: body.description,
-      trigger_type: body.triggerType,
+      trigger_type: triggerType,
+      trigger_keyword: body.triggerKeyword === undefined ? undefined : (body.triggerKeyword?.trim() || null),
       trigger_tag_id: body.triggerTagId,
       is_active: body.isActive !== undefined ? (body.isActive ? 1 : 0) : undefined,
     });
@@ -297,6 +312,58 @@ scenarios.delete('/api/scenarios/:id/steps/:stepId', async (c) => {
     return c.json({ success: true, data: null });
   } catch (err) {
     console.error('DELETE /api/scenarios/:id/steps/:stepId error:', err);
+    return c.json({ success: false, error: 'Internal server error' }, 500);
+  }
+});
+
+// GET /api/scenarios/:id/enrollments - followers enrolled in a scenario (acting account only)
+scenarios.get('/api/scenarios/:id/enrollments', async (c) => {
+  try {
+    const account = await resolveAccount(c);
+    if (!account) return c.json({ success: false, error: 'account not found' }, 404);
+    const scenarioId = c.req.param('id');
+    const db = c.env.DB;
+
+    // 404 (not 403) so another account's scenario ids are not revealed.
+    const scenario = await db
+      .prepare('SELECT id FROM scenarios WHERE id = ? AND account_id = ?')
+      .bind(scenarioId, account.id)
+      .first();
+    if (!scenario) return c.json({ success: false, error: 'Scenario not found' }, 404);
+
+    const status = c.req.query('status');
+    const requested = Number(c.req.query('limit') ?? '200');
+    const limit = Number.isFinite(requested) ? Math.min(Math.max(Math.trunc(requested), 1), 500) : 200;
+    const conditions = ['fs.scenario_id = ?', 'f.account_id = ?'];
+    const binds: unknown[] = [scenarioId, account.id];
+    if (status) {
+      conditions.push('fs.status = ?');
+      binds.push(status);
+    }
+    const result = await db
+      .prepare(
+        `SELECT fs.id, fs.follower_id, fs.scenario_id, fs.current_step, fs.status, fs.next_step_at, fs.enrolled_at, fs.updated_at,
+                f.name AS follower_name, f.username AS follower_username, f.profile_pic_url AS follower_picture_url
+         FROM follower_scenarios fs
+         JOIN followers f ON f.id = fs.follower_id
+         WHERE ${conditions.join(' AND ')}
+         ORDER BY fs.enrolled_at DESC, fs.id DESC
+         LIMIT ?`,
+      )
+      .bind(...binds, limit)
+      .all<DbFriendScenario & { follower_name: string | null; follower_username: string | null; follower_picture_url: string | null }>();
+
+    return c.json({
+      success: true,
+      data: result.results.map((row) => ({
+        ...serializeFriendScenario(row),
+        friendName: row.follower_name,
+        friendUsername: row.follower_username,
+        friendPictureUrl: row.follower_picture_url,
+      })),
+    });
+  } catch (err) {
+    console.error('GET /api/scenarios/:id/enrollments error:', err);
     return c.json({ success: false, error: 'Internal server error' }, 500);
   }
 });

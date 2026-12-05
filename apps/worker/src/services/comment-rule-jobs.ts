@@ -4,6 +4,7 @@ import { messagingEligibility } from './messaging-window.js';
 import { sendCommentPrivateReply, PrivateReplyNotAttemptedError } from './private-reply.js';
 import { describeFailure, recordDeliveryFailure } from '../lib/delivery-failures.js';
 import { isOutboundPaused } from './human-touch.js';
+import { isAutoReplyPaused } from './chat-state.js';
 
 /** 'thread' = POST /{comment-id}/replies (nested reply, default). 'mention' = legacy top-level @username comment on the media. */
 export type PublicReplyMode = 'thread' | 'mention';
@@ -74,13 +75,27 @@ export async function processCommentRuleJobs(db: D1Database, client: InstagramCl
     // Operator stop switch: jobs stay pending, they resume after unpausing.
     if (await isOutboundPaused(db)) return;
     await db.prepare("UPDATE comment_rule_jobs SET status='uncertain', reason='interrupted' WHERE account_id=? AND status='processing' AND julianday(started_at)<julianday(?)").bind(accountId, new Date(Date.now() - 5 * 60000).toISOString()).run();
-    const rows = await db.prepare(`SELECT j.*,f.igsid FROM comment_rule_jobs j JOIN followers f ON f.id=j.follower_id AND f.account_id=j.account_id
+    const now = new Date().toISOString();
+    let rows: { results: CommentJob[] };
+    try {
+        rows = await db.prepare(`SELECT j.*,f.igsid FROM comment_rule_jobs j JOIN followers f ON f.id=j.follower_id AND f.account_id=j.account_id
+    WHERE j.account_id=? AND j.status='pending' AND j.delivery_mode!='awaiting_inbound'
+      AND NOT EXISTS(SELECT 1 FROM follower_chat_state cs WHERE cs.follower_id=j.follower_id AND cs.auto_reply_paused=1)
+      AND (j.gate_delivery_id IS NULL OR EXISTS(SELECT 1 FROM gate_deliveries d JOIN engagement_gates g ON g.id=d.gate_id WHERE d.id=j.gate_delivery_id AND g.status='active'))
+      AND julianday(j.due_at)<=julianday(?) ORDER BY j.due_at LIMIT 5`)
+            .bind(accountId, now).all<CommentJob>();
+    } catch {
+        // Fallback when follower_chat_state is not yet present (pre-0028 DB).
+        rows = await db.prepare(`SELECT j.*,f.igsid FROM comment_rule_jobs j JOIN followers f ON f.id=j.follower_id AND f.account_id=j.account_id
     WHERE j.account_id=? AND j.status='pending' AND j.delivery_mode!='awaiting_inbound' AND (j.gate_delivery_id IS NULL OR EXISTS(SELECT 1 FROM gate_deliveries d JOIN engagement_gates g ON g.id=d.gate_id WHERE d.id=j.gate_delivery_id AND g.status='active')) AND julianday(j.due_at)<=julianday(?) ORDER BY j.due_at LIMIT 5`)
-        .bind(accountId, new Date().toISOString()).all<CommentJob>();
+            .bind(accountId, now).all<CommentJob>();
+    }
     const deadline = Date.now() + 15000;
     for (const job of rows.results) {
         if (Date.now() >= deadline)
             break;
+        if (await isAutoReplyPaused(db, job.follower_id))
+            continue;
         const claim = await db.prepare("UPDATE comment_rule_jobs SET status='processing',started_at=?,attempt_count=attempt_count+1 WHERE id=? AND status='pending' AND NOT EXISTS(SELECT 1 FROM data_deletion_locks WHERE account_id=?) AND (gate_delivery_id IS NULL OR EXISTS(SELECT 1 FROM gate_deliveries d JOIN engagement_gates g ON g.id=d.gate_id WHERE d.id=comment_rule_jobs.gate_delivery_id AND g.status='active')) RETURNING id").bind(new Date().toISOString(), job.id, accountId).first();
         if (!claim)
             continue;
